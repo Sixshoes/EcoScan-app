@@ -1969,7 +1969,7 @@ const App: React.FC = () => {
         </div>
 
         {/* Zone 2: Primary Workspace Navigation & Tutorial Access */}
-        <nav className="flex items-center gap-1.5 overflow-x-auto custom-scrollbar">
+        <nav className="flex items-center gap-1 min-w-0 flex-1 overflow-x-auto custom-scrollbar">
           <button
             id="nav-database"
             type="button"
@@ -1977,7 +1977,7 @@ const App: React.FC = () => {
               await flushPendingSave();
               setViewMode('search');
             }}
-            className={`px-3.5 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
+            className={`px-3 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums ${
               viewMode === 'search'
                 ? 'bg-slate-900 text-white'
                 : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100'
@@ -1994,7 +1994,7 @@ const App: React.FC = () => {
             id="nav-workspace"
             type="button"
             onClick={() => setViewMode(formData ? 'detail' : 'file')}
-            className={`px-3.5 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`px-3 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               viewMode !== 'search'
                 ? 'bg-slate-900 text-white'
                 : 'text-slate-700 hover:text-slate-950 hover:bg-slate-100'
@@ -2010,7 +2010,7 @@ const App: React.FC = () => {
           <button
             type="button"
             onClick={handleFindDuplicates}
-            className="hidden md:flex px-3 py-2 rounded-lg text-sm font-semibold items-center gap-1.5 text-slate-700 hover:text-slate-950 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+            className="hidden md:flex px-2.5 py-2 rounded-lg text-sm font-semibold items-center gap-1.5 text-slate-700 hover:text-slate-950 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
           >
             <Layers className="w-4 h-4" />
             <span>重複管理</span>
@@ -2027,7 +2027,7 @@ const App: React.FC = () => {
             id="btn-tutorial"
             type="button"
             onClick={() => setShowUserGuideModal(true)}
-            className="px-3 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5 text-indigo-700 bg-indigo-50/80 hover:bg-indigo-100 border border-indigo-200/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="px-2.5 py-2 rounded-lg text-sm font-semibold flex items-center gap-1.5 text-indigo-700 bg-indigo-50/80 hover:bg-indigo-100 border border-indigo-200/80 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="開啟完整圖文使用教學指南"
           >
             <BookOpen className="w-4 h-4" />
@@ -2038,7 +2038,7 @@ const App: React.FC = () => {
             id="btn-replay-tour"
             type="button"
             onClick={handleStartInteractiveTour}
-            className="hidden sm:flex px-3 py-2 rounded-lg text-sm font-semibold items-center gap-1.5 text-slate-700 hover:text-indigo-700 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden xl:flex px-2.5 py-2 rounded-lg text-sm font-semibold items-center gap-1.5 text-slate-700 hover:text-indigo-700 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="重看互動式步驟導覽教學"
           >
             <RotateCcw className="w-4 h-4" />
@@ -2048,7 +2048,7 @@ const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setShowShortcutsModal(true)}
-            className="hidden xl:flex px-2.5 py-2 rounded-lg text-sm font-medium items-center gap-1.5 text-slate-600 hover:text-slate-950 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="hidden 2xl:flex px-2.5 py-2 rounded-lg text-sm font-medium items-center gap-1.5 text-slate-600 hover:text-slate-950 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="檢視鍵盤快捷鍵 (?)"
           >
             <Keyboard className="w-4 h-4" />

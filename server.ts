@@ -2,12 +2,14 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI } from '@google/genai';
 import { Client as NotionClient } from '@notionhq/client';
 import { rateLimit } from 'express-rate-limit';
 import admin from 'firebase-admin';
 import { getFirestore } from 'firebase-admin/firestore';
 import crypto from 'crypto';
+import dns from 'dns/promises';
+import net from 'net';
 import { normalizeCountry } from './utils/countries';
 import { detectCardClockwiseRotation } from './utils/cardOrientationServer';
 import {
@@ -78,6 +80,242 @@ const normalizeSecret = (value: string | undefined): string => {
     .replace(/^Bearer\s+/i, '');
 };
 
+const GEMINI_DEFAULT_MODEL = 'gemini-helium';
+const GEMINI_INTENT_MODEL = 'gemini-3.5-flash-lite';
+const SESSION_COOKIE_NAME = 'ecoscan_session';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_REMOTE_IMAGE_BYTES = 15 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS = 3;
+
+class ImageFetchError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'ImageFetchError';
+    this.statusCode = statusCode;
+  }
+}
+
+const isPrivateIpv4 = (ip: string): boolean => {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 192 && b === 0 && parts[2] === 2) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true; // Multicast / reserved
+  return false;
+};
+
+const isPrivateIp = (rawIp: string): boolean => {
+  const ip = rawIp.replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
+  const ver = net.isIP(ip);
+  if (ver === 4) return isPrivateIpv4(ip);
+  if (ver !== 6) return true;
+  if (ip === '::' || ip === '::1') return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
+  if (/^fe[89ab]/.test(ip)) return true; // Link-local fe80::/10
+  if (ip.startsWith('ff')) return true; // Multicast
+  const mappedDotted = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  if (mappedDotted) return isPrivateIpv4(mappedDotted[1]);
+  const mappedHex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+  }
+  return false;
+};
+
+const assertSafeImageUrl = async (rawUrl: string): Promise<URL> => {
+  let parsed: URL;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new ImageFetchError('無效的圖片網址格式', 400);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new ImageFetchError('僅允許透過 HTTPS 讀取外部圖片', 400);
+  }
+  if (parsed.username || parsed.password) {
+    throw new ImageFetchError('圖片網址不可包含帳號或密碼', 400);
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '').toLowerCase();
+  if (
+    !hostname ||
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname.endsWith('.local') ||
+    hostname.endsWith('.internal') ||
+    hostname === 'metadata.google.internal' ||
+    hostname === 'metadata.goog'
+  ) {
+    throw new ImageFetchError('禁止存取內部或本機位址', 400);
+  }
+  if (net.isIP(hostname) !== 0) {
+    if (isPrivateIp(hostname)) {
+      throw new ImageFetchError('禁止存取私有或保留 IP 位址', 400);
+    }
+    return parsed;
+  }
+  let records: Array<{ address: string }>;
+  try {
+    records = await dns.lookup(hostname, { all: true, verbatim: true });
+  } catch {
+    throw new ImageFetchError('無法解析圖片主機網域名稱', 400);
+  }
+  if (!records || records.length === 0) {
+    throw new ImageFetchError('找不到圖片主機位址', 400);
+  }
+  for (const rec of records) {
+    if (isPrivateIp(rec.address)) {
+      throw new ImageFetchError('圖片網域指向受限制的私有或保留位址', 400);
+    }
+  }
+  return parsed;
+};
+
+const safeFetchImage = async (rawUrl: string): Promise<{ buffer: Buffer; mimeType: string }> => {
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= MAX_IMAGE_REDIRECTS; hop++) {
+    const validatedUrl = await assertSafeImageUrl(currentUrl);
+    const resp = await fetch(validatedUrl.toString(), {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      const location = resp.headers.get('location');
+      if (!location || hop === MAX_IMAGE_REDIRECTS) {
+        throw new ImageFetchError('圖片轉址次數過多或缺少目標位址', 400);
+      }
+      currentUrl = new URL(location, validatedUrl).toString();
+      continue;
+    }
+    if (!resp.ok) {
+      throw new ImageFetchError(`讀取遠端圖片失敗 (${resp.status})`, 502);
+    }
+    const contentType = String(resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      throw new ImageFetchError('遠端回應並非有效圖片格式', 400);
+    }
+    const contentLenHeader = resp.headers.get('content-length');
+    if (contentLenHeader && Number(contentLenHeader) > MAX_REMOTE_IMAGE_BYTES) {
+      throw new ImageFetchError('圖片檔案超過 15MB 限制', 400);
+    }
+    const reader = resp.body?.getReader();
+    if (!reader) {
+      const fallbackBuf = Buffer.from(await resp.arrayBuffer());
+      if (fallbackBuf.length > MAX_REMOTE_IMAGE_BYTES) {
+        throw new ImageFetchError('圖片檔案超過 15MB 限制', 400);
+      }
+      return { buffer: fallbackBuf, mimeType: contentType || 'image/jpeg' };
+    }
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_REMOTE_IMAGE_BYTES) {
+          await reader.cancel().catch(() => {});
+          throw new ImageFetchError('圖片檔案超過 15MB 限制', 400);
+        }
+        chunks.push(value);
+      }
+    }
+    return { buffer: Buffer.concat(chunks), mimeType: contentType || 'image/jpeg' };
+  }
+  throw new ImageFetchError('圖片讀取失敗', 400);
+};
+
+const timingSafeEqualStr = (a: string, b: string): boolean => {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+};
+
+const parseCookies = (cookieHeader: string | undefined): Record<string, string> => {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const rawVal = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
+};
+
+const signSessionToken = (expMs: number, secret: string): string => {
+  const payload = String(expMs);
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+};
+
+const verifySessionToken = (token: string | undefined, secret: string): boolean => {
+  if (!token || !secret) return false;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const expStr = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!/^\d+$/.test(expStr) || !/^[0-9a-f]{64}$/i.test(sig)) return false;
+  const expMs = Number(expStr);
+  if (!Number.isFinite(expMs) || expMs <= Date.now()) return false;
+  const expectedSig = crypto.createHmac('sha256', secret).update(expStr).digest('hex');
+  return timingSafeEqualStr(sig.toLowerCase(), expectedSig.toLowerCase());
+};
+
+const extractInteractionText = (interaction: any): string => {
+  if (typeof interaction?.output_text === 'string' && interaction.output_text.length > 0) {
+    return interaction.output_text;
+  }
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const step = steps[i];
+    if (step?.type === 'model_output' && Array.isArray(step.content)) {
+      const text = step.content
+        .filter((item: any) => item?.type === 'text' && typeof item.text === 'string')
+        .map((item: any) => item.text)
+        .join('');
+      if (text) return text;
+    }
+  }
+  return '';
+};
+
+const extractInteractionSources = (interaction: any): { title: string; url: string }[] => {
+  const seen = new Set<string>();
+  const sources: { title: string; url: string }[] = [];
+  const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+  for (const step of steps) {
+    if (step?.type !== 'model_output' || !Array.isArray(step.content)) continue;
+    for (const item of step.content) {
+      if (!Array.isArray(item?.annotations)) continue;
+      for (const ann of item.annotations) {
+        if (ann?.type === 'url_citation' && typeof ann.url === 'string' && ann.url && !seen.has(ann.url)) {
+          seen.add(ann.url);
+          sources.push({
+            title: ann.title || '來源',
+            url: ann.url,
+          });
+        }
+      }
+    }
+  }
+  return sources;
+};
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
@@ -119,6 +357,61 @@ async function startServer() {
     });
   };
 
+  const appAccessToken = normalizeSecret(process.env.APP_ACCESS_TOKEN);
+  const sessionSecret =
+    normalizeSecret(process.env.APP_SESSION_SECRET) ||
+    (appAccessToken
+      ? crypto.createHash('sha256').update(`ecoscan-session:${appAccessToken}`).digest('hex')
+      : '');
+  const allowedOrigins = new Set(
+    String(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  const usePrivateImageStorage = process.env.PRIVATE_IMAGE_STORAGE === 'true';
+
+  if (!appAccessToken) {
+    console.warn('[SECURITY_WARNING] APP_ACCESS_TOKEN 未設定，目前以本機開發模式運行；部署上線前請務必設定 APP_ACCESS_TOKEN。');
+  }
+
+  const isHttpsRequest = (req: express.Request): boolean => {
+    const fwdProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    return Boolean(req.secure || fwdProto === 'https');
+  };
+
+  const buildSessionCookie = (value: string, maxAgeSeconds: number, secure: boolean): string => {
+    const sameSite = secure ? 'None; Secure' : 'Lax';
+    return `${SESSION_COOKIE_NAME}=${encodeURIComponent(value)}; HttpOnly; Path=/; Max-Age=${maxAgeSeconds}; SameSite=${sameSite}`;
+  };
+
+  const isAuthenticatedRequest = (req: express.Request): boolean => {
+    if (!appAccessToken) return true;
+    const authHeader = String(req.headers.authorization || '');
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      const bearer = authHeader.slice(7).trim();
+      if (bearer && timingSafeEqualStr(bearer, appAccessToken)) return true;
+    }
+    const cookies = parseCookies(req.headers.cookie);
+    return verifySessionToken(cookies[SESSION_COOKIE_NAME], sessionSecret);
+  };
+
+  // Security headers (omit X-Frame-Options so AI Studio preview iframe continues to load)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
+
+  // Strict rate limiter for login attempts
+  const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    limit: 10,
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    message: { success: false, error: '登入嘗試次數過多，請於 15 分鐘後再試。' },
+  });
+
   const notionImageProperty = normalizeSecret(process.env.NOTION_IMAGE_PROPERTY) || 'image_url';
 
   // --- Middleware ---
@@ -129,13 +422,88 @@ async function startServer() {
   // Apply general limiter to all /api routes
   app.use('/api/', apiLimiter);
 
-  // Apply heavy limiter to expensive endpoints (AI 分析、Notion 寫入與大量讀取)
+  // CSRF Origin validation on mutating /api requests
+  app.use('/api/', (req, res, next) => {
+    if (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH' || req.method === 'DELETE') {
+      const origin = req.headers.origin;
+      if (origin) {
+        try {
+          const originUrl = new URL(origin);
+          const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+          const hostMatched = Boolean(reqHost && originUrl.host === reqHost);
+          const allowListMatched = allowedOrigins.has(originUrl.origin);
+          if (!hostMatched && !allowListMatched) {
+            return res.status(403).json({
+              success: false,
+              code: 'CSRF_BLOCKED',
+              error: '請求來源未經授權',
+            });
+          }
+        } catch {
+          return res.status(403).json({
+            success: false,
+            code: 'CSRF_BLOCKED',
+            error: '無效的請求來源標頭',
+          });
+        }
+      }
+    }
+    next();
+  });
+
+  // --- Auth Endpoints (Mounted before auth guard) ---
+  app.get('/api/auth/status', (req, res) => {
+    res.json({
+      success: true,
+      authRequired: Boolean(appAccessToken),
+      authenticated: isAuthenticatedRequest(req),
+    });
+  });
+
+  app.post('/api/auth/login', authLimiter, (req, res) => {
+    if (!appAccessToken) {
+      return res.json({ success: true, authRequired: false, authenticated: true });
+    }
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password || !timingSafeEqualStr(password, appAccessToken)) {
+      return res.status(401).json({
+        success: false,
+        code: 'INVALID_CREDENTIALS',
+        error: '存取密碼不正確',
+      });
+    }
+    const token = signSessionToken(Date.now() + SESSION_TTL_MS, sessionSecret);
+    res.setHeader('Set-Cookie', buildSessionCookie(token, Math.floor(SESSION_TTL_MS / 1000), isHttpsRequest(req)));
+    return res.json({ success: true, authRequired: true, authenticated: true });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    res.setHeader('Set-Cookie', buildSessionCookie('', 0, isHttpsRequest(req)));
+    return res.json({ success: true });
+  });
+
+  // Auth Guard for all remaining /api/* endpoints
+  app.use('/api/', (req, res, next) => {
+    if (!appAccessToken) return next();
+    if (isAuthenticatedRequest(req)) return next();
+    return res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: '請先輸入存取密碼登入系統',
+    });
+  });
+
+  // Apply heavy limiter to expensive endpoints (AI 分析、Notion 讀寫與批次維護)
   app.use([
-    '/api/chat', 
-    '/api/analyze-card', 
-    '/api/notion/save', 
-    '/api/notion/load', 
-    '/api/notion/delete/:id'
+    '/api/chat',
+    '/api/analyze-card',
+    '/api/notion/save',
+    '/api/notion/load',
+    '/api/notion/delete/:id',
+    '/api/notion/archived',
+    '/api/notion/restore',
+    '/api/notion/batch-maintenance',
+    '/api/cards/auto-upright',
   ], heavyLimiter);
 
   /**
@@ -775,11 +1143,8 @@ async function startServer() {
             return det ? det.recommendedRotation : curRot;
           }
           if (src.startsWith('http')) {
-            const resp = await fetch(src);
-            if (!resp.ok) return curRot;
-            const buf = Buffer.from(await resp.arrayBuffer());
-            const ct = resp.headers.get('content-type') || 'image/jpeg';
-            const det = detectCardClockwiseRotation(buf, ct, curRot);
+            const { buffer, mimeType: ct } = await safeFetchImage(src);
+            const det = detectCardClockwiseRotation(buffer, ct, curRot);
             return det ? det.recommendedRotation : curRot;
           }
         } catch {
@@ -1114,12 +1479,12 @@ async function startServer() {
     try {
       const { action, image, imageUrl, mimeType, card, cards } = req.body;
       const ai = getAiClient();
-      const model = 'gemini-4-hydrogen';
+      const model = GEMINI_DEFAULT_MODEL;
 
       if (action === 'summaryFromText') {
         const prompt = `請根據以下名片資訊，撰寫一段「精簡專業」的介紹文 (約 50-100 字，繁體中文)。\n姓名: ${card.lastName}${card.firstName}\n公司: ${card.company}\n職稱: ${card.title}\n部門: ${card.department || ''}\n產業: ${card.industry || ''}\n備註: ${card.notes || ''}\n【撰寫要求】：直接回傳純文字，不需標題。`;
-        const response = await ai.models.generateContent({ model, contents: prompt });
-        return res.json({ success: true, summary: response.text?.trim() || "" });
+        const interaction = await ai.interactions.create({ model, input: prompt, store: false });
+        return res.json({ success: true, summary: extractInteractionText(interaction).trim() });
       }
 
       if (action === 'batchSummaries') {
@@ -1127,32 +1492,35 @@ async function startServer() {
             id: c.id, name: `${c.lastName}${c.firstName}`, company: c.company, title: c.title, department: c.department || '', industry: c.industry || '', notes: c.notes || ''
         }));
         const prompt = `你是專業的名片分析師。請為以下 JSON 陣列中的每一筆名片資料，生成一段「精簡專業」的介紹文 (約 50-80 字，繁體中文)。\n【輸入資料】:\n${JSON.stringify(simplifiedData)}\n請回傳 JSON Array: [{"id": "對應ID", "summary": "介紹文"}]`;
-        const response = await ai.models.generateContent({
+        const interaction = await ai.interactions.create({
             model,
-            contents: prompt,
-            config: {
-                responseMimeType: "application/json",
-                responseSchema: {
-                    type: Type.ARRAY,
-                    items: { 
-                      type: Type.OBJECT, 
-                      properties: { id: { type: Type.STRING }, summary: { type: Type.STRING } }, 
-                      required: ["id", "summary"] 
+            input: prompt,
+            store: false,
+            response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: { id: { type: 'string' }, summary: { type: 'string' } },
+                      required: ['id', 'summary']
                     }
                 }
             }
         });
-        const summaries = response.text ? JSON.parse(response.text) : [];
+        const rawText = extractInteractionText(interaction);
+        const summaries = rawText ? JSON.parse(rawText) : [];
         return res.json({ success: true, summaries });
       }
 
       if (action === 'extractInfo') {
-        const response = await ai.models.generateContent({
+        const interaction = await ai.interactions.create({
           model,
-          contents: {
-            parts: [
-              { inlineData: { mimeType: mimeType || 'image/jpeg', data: image } },
-              { text: `你是一位專業的名片資料分析專家，專門為 QS Hub 系統處理全球名片。請提取肉眼可見的資訊，並以 JSON 格式回傳。包含 firstName, lastName, title, company, email, phone 等欄位。
+          store: false,
+          input: [
+            { type: 'image', mime_type: mimeType || 'image/jpeg', data: image },
+            { type: 'text', text: `你是一位專業的名片資料分析專家，專門為 QS Hub 系統處理全球名片。請提取肉眼可見的資訊，並以 JSON 格式回傳。包含 firstName, lastName, title, company, email, phone 等欄位。
 【嚴格規則】：
 1. **絕對忠於原圖**：僅提取名片上「肉眼可見」的文字資訊。若名片上沒有該資訊，請留空，嚴禁自行推測。
 2. **語言處理**：
@@ -1179,79 +1547,81 @@ async function startServer() {
 2. **reasoning (分類依據)**：請說明為什麼將其歸類為 Academic、Employer、Staff 或 Other。
 
 請以 JSON 格式回傳。` },
-            ],
-          },
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
               properties: {
-                prefix: { type: Type.STRING },
-                firstName: { type: Type.STRING },
-                lastName: { type: Type.STRING },
-                title: { type: Type.STRING },
-                company: { type: Type.STRING },
-                department: { type: Type.STRING },
-                industry: { type: Type.STRING },
-                country: { type: Type.STRING },
-                email: { type: Type.STRING },
-                subject: { type: Type.STRING },
-                phone: { type: Type.STRING },
-                fax: { type: Type.STRING },
-                website: { type: Type.STRING },
-                address: { type: Type.STRING },
-                category: { type: Type.STRING, enum: ["employer", "academic", "staff", "other"] },
-                summary: { type: Type.STRING },
-                reasoning: { type: Type.STRING },
+                prefix: { type: 'string' },
+                firstName: { type: 'string' },
+                lastName: { type: 'string' },
+                title: { type: 'string' },
+                company: { type: 'string' },
+                department: { type: 'string' },
+                industry: { type: 'string' },
+                country: { type: 'string' },
+                email: { type: 'string' },
+                subject: { type: 'string' },
+                phone: { type: 'string' },
+                fax: { type: 'string' },
+                website: { type: 'string' },
+                address: { type: 'string' },
+                category: { type: 'string', enum: ['employer', 'academic', 'staff', 'other'] },
+                summary: { type: 'string' },
+                reasoning: { type: 'string' },
                 translations: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: {
-                    title: { type: Type.STRING },
-                    company: { type: Type.STRING },
-                    department: { type: Type.STRING },
-                    industry: { type: Type.STRING },
-                    subject: { type: Type.STRING },
-                    country: { type: Type.STRING }
+                    title: { type: 'string' },
+                    company: { type: 'string' },
+                    department: { type: 'string' },
+                    industry: { type: 'string' },
+                    subject: { type: 'string' },
+                    country: { type: 'string' }
                   }
                 }
               },
-              required: ["firstName", "lastName", "title", "company", "category", "summary", "reasoning", "translations"],
+              required: ['firstName', 'lastName', 'title', 'company', 'category', 'summary', 'reasoning', 'translations'],
             },
           },
         });
-        const data = response.text ? JSON.parse(response.text) : {};
+        const rawText = extractInteractionText(interaction);
+        const data = rawText ? JSON.parse(rawText) : {};
         if (data.country) data.country = normalizeCountry(data.country);
         if (data.translations?.country) data.translations.country = normalizeCountry(data.translations.country);
         return res.json({ success: true, result: data });
       }
 
       if (action === 'detectCards') {
-        const response = await ai.models.generateContent({
-            model, 
-            contents: {
-              parts: [
-                { inlineData: { mimeType: mimeType || 'image/jpeg', data: image } },
-                { text: "Identify the bounding boxes for each business card (or business card text cluster / contact information area) in this image. Note: 1) The image may be a scanned document (e.g. A4 flatbed scan) where the card has a white background with no distinct physical borders; in that case, detect the bounding box around the cluster of contact details/logo. 2) The card or text may be oriented horizontally or vertically (rotated 90, 180, or 270 degrees). Return JSON with 'boxes' array where coordinates are normalized integers or numbers from 0 to 1000." },
-              ],
-            },
-            config: {
-              responseMimeType: "application/json",
-              responseSchema: {
-                type: Type.OBJECT,
+        const interaction = await ai.interactions.create({
+            model,
+            store: false,
+            input: [
+              { type: 'image', mime_type: mimeType || 'image/jpeg', data: image },
+              { type: 'text', text: "Identify the bounding boxes for each business card (or business card text cluster / contact information area) in this image. Note: 1) The image may be a scanned document (e.g. A4 flatbed scan) where the card has a white background with no distinct physical borders; in that case, detect the bounding box around the cluster of contact details/logo. 2) The card or text may be oriented horizontally or vertically (rotated 90, 180, or 270 degrees). Return JSON with 'boxes' array where coordinates are normalized integers or numbers from 0 to 1000." },
+            ],
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
                 properties: {
                   boxes: {
-                    type: Type.ARRAY,
+                    type: 'array',
                     items: {
-                      type: Type.OBJECT,
-                      properties: { ymin: { type: Type.NUMBER }, xmin: { type: Type.NUMBER }, ymax: { type: Type.NUMBER }, xmax: { type: Type.NUMBER } },
-                      required: ["ymin", "xmin", "ymax", "xmax"]
+                      type: 'object',
+                      properties: { ymin: { type: 'number' }, xmin: { type: 'number' }, ymax: { type: 'number' }, xmax: { type: 'number' } },
+                      required: ['ymin', 'xmin', 'ymax', 'xmax']
                     }
                   }
                 }
               }
             }
         });
-        const data = response.text ? JSON.parse(response.text) : { boxes: [] };
+        const rawText = extractInteractionText(interaction);
+        const data = rawText ? JSON.parse(rawText) : { boxes: [] };
         return res.json({ success: true, boxes: data.boxes || [] });
       }
 
@@ -1282,13 +1652,9 @@ async function startServer() {
             resolvedMimeType = String(imageUrl).match(/data:(.*?);/)?.[1] || 'image/jpeg';
             resolvedBase64 = String(imageUrl).split(',')[1] || '';
           } else if (/^https?:\/\//i.test(String(imageUrl))) {
-            const imgResp = await fetch(String(imageUrl));
-            if (!imgResp.ok) {
-              throw new Error(`無法讀取反面影像網址 (${imgResp.status})`);
-            }
-            const arrBuf = await imgResp.arrayBuffer();
-            resolvedBase64 = Buffer.from(arrBuf).toString('base64');
-            resolvedMimeType = imgResp.headers.get('content-type') || 'image/jpeg';
+            const { buffer, mimeType: ct } = await safeFetchImage(String(imageUrl));
+            resolvedBase64 = buffer.toString('base64');
+            resolvedMimeType = ct;
           }
         }
 
@@ -1312,41 +1678,42 @@ async function startServer() {
         }
 
         const fieldsPropertiesSchema = {
-          prefix: { type: Type.STRING },
-          firstName: { type: Type.STRING },
-          lastName: { type: Type.STRING },
-          title: { type: Type.STRING },
-          company: { type: Type.STRING },
-          department: { type: Type.STRING },
-          industry: { type: Type.STRING },
-          country: { type: Type.STRING },
-          email: { type: Type.STRING },
-          subject: { type: Type.STRING },
-          phone: { type: Type.STRING },
-          fax: { type: Type.STRING },
-          website: { type: Type.STRING },
-          address: { type: Type.STRING },
-          notes: { type: Type.STRING },
+          prefix: { type: 'string' },
+          firstName: { type: 'string' },
+          lastName: { type: 'string' },
+          title: { type: 'string' },
+          company: { type: 'string' },
+          department: { type: 'string' },
+          industry: { type: 'string' },
+          country: { type: 'string' },
+          email: { type: 'string' },
+          subject: { type: 'string' },
+          phone: { type: 'string' },
+          fax: { type: 'string' },
+          website: { type: 'string' },
+          address: { type: 'string' },
+          notes: { type: 'string' },
           translations: {
-            type: Type.OBJECT,
+            type: 'object',
             properties: {
-              title: { type: Type.STRING },
-              company: { type: Type.STRING },
-              department: { type: Type.STRING },
-              industry: { type: Type.STRING },
-              subject: { type: Type.STRING },
-              country: { type: Type.STRING },
+              title: { type: 'string' },
+              company: { type: 'string' },
+              department: { type: 'string' },
+              industry: { type: 'string' },
+              subject: { type: 'string' },
+              country: { type: 'string' },
             },
           },
         };
 
-        const response = await ai.models.generateContent({
+        const interaction = await ai.interactions.create({
           model,
-          contents: {
-            parts: [
-              { inlineData: { mimeType: resolvedMimeType, data: resolvedBase64 } },
-              {
-                text: `你是一位專業的雙面名片比對與資料擷取專家。使用者已提供名片「正面」既有資料，現在請分析這張「名片反面」影像（若影像呈現 90/180/270 度旋轉請自動轉正閱讀），完成以下兩項任務：
+          store: false,
+          input: [
+            { type: 'image', mime_type: resolvedMimeType, data: resolvedBase64 },
+            {
+              type: 'text',
+              text: `你是一位專業的雙面名片比對與資料擷取專家。使用者已提供名片「正面」既有資料，現在請分析這張「名片反面」影像（若影像呈現 90/180/270 度旋轉請自動轉正閱讀），完成以下兩項任務：
 
 【正面既有資料】：
 ${frontSummary}
@@ -1367,24 +1734,24 @@ ${frontSummary}
 - \`hasDifferentOrg\`：布林值。正反面是否為「非單純翻譯、非單純上下級系所」的不同機構／公司？（單純中翻英或同校系所填 false；不同學校/公司/協會填 true）。
 - \`hasDifferentPerson\`：布林值。正反面都印有姓名，且明顯不是同一人時填 true（若只是同一人的中文名與英文名對照，請填 false）。
 - \`conflictSummary\`：繁體中文簡短說明正反面的關係或差異重點（例如：「反面為英文版對照資訊」、「反面包含另一兼任職稱：研究中心主任」、「正反面機構不同：正面為臺灣大學，反面為台灣文創學會」）。`,
-              },
-            ],
-          },
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
+            },
+          ],
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
               properties: {
                 relationType: {
-                  type: Type.STRING,
+                  type: 'string',
                   enum: ['bilingual_mirror', 'dual_role_same_person', 'different_entity'],
                 },
-                hasDifferentTitle: { type: Type.BOOLEAN },
-                hasDifferentOrg: { type: Type.BOOLEAN },
-                hasDifferentPerson: { type: Type.BOOLEAN },
-                conflictSummary: { type: Type.STRING },
+                hasDifferentTitle: { type: 'boolean' },
+                hasDifferentOrg: { type: 'boolean' },
+                hasDifferentPerson: { type: 'boolean' },
+                conflictSummary: { type: 'string' },
                 backOnly: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: fieldsPropertiesSchema,
                   required: ['firstName', 'lastName', 'title', 'company', 'notes', 'translations'],
                 },
@@ -1401,7 +1768,8 @@ ${frontSummary}
           },
         });
 
-        const parsed = response.text ? JSON.parse(response.text) : {};
+        const rawText = extractInteractionText(interaction);
+        const parsed = rawText ? JSON.parse(rawText) : {};
         if (parsed.backOnly) {
           if (parsed.backOnly.country) {
             parsed.backOnly.country = normalizeCountry(parsed.backOnly.country);
@@ -1455,29 +1823,35 @@ ${frontSummary}
 【輸出要求】：
 請回傳 JSON 物件包含 subject (信件主旨) 與 body (信件內文，分段清晰，不需包含多餘說明文字)。`;
 
-        const response = await ai.models.generateContent({
+        const interaction = await ai.interactions.create({
           model,
-          contents: prompt,
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
+          input: prompt,
+          store: false,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
               properties: {
-                subject: { type: Type.STRING },
-                body: { type: Type.STRING }
+                subject: { type: 'string' },
+                body: { type: 'string' }
               },
-              required: ["subject", "body"]
+              required: ['subject', 'body']
             }
           }
         });
 
-        const draft = response.text ? JSON.parse(response.text) : { subject: '', body: '' };
+        const rawText = extractInteractionText(interaction);
+        const draft = rawText ? JSON.parse(rawText) : { subject: '', body: '' };
         return res.json({ success: true, draft });
       }
 
       return res.status(400).json({ success: false, error: "Invalid action" });
     } catch (e: any) { 
       console.error("[SERVER_ERROR] analyze-card:", e);
+      if (e instanceof ImageFetchError) {
+        return res.status(e.statusCode).json({ success: false, error: e.message });
+      }
       const rawMsg = e?.message || String(e);
       let userFriendlyError = rawMsg;
       if (rawMsg.includes('spending cap') || rawMsg.includes('RESOURCE_EXHAUSTED') || rawMsg.includes('429')) {
@@ -1502,17 +1876,19 @@ ${frontSummary}
   });
 
   // --- AI：意圖分析 (POST) ---
-  app.post('/api/chat/intent', heavyLimiter, async (req, res) => {
+  // Note: heavyLimiter is already mounted on /api/chat prefix above; do not attach twice.
+  app.post('/api/chat/intent', async (req, res) => {
     try {
       const { prompt } = req.body;
       if (!prompt) return res.status(400).json({ success: false, error: "Missing prompt" });
 
       const ai = getAiClient();
-      const model = 'gemini-4-hydrogen';
+      const model = GEMINI_INTENT_MODEL;
 
-      const response = await ai.models.generateContent({
+      const interaction = await ai.interactions.create({
         model,
-        contents: `分析使用者的對話意圖，並提取搜尋過濾條件。
+        store: false,
+        input: `分析使用者的對話意圖，並提取搜尋過濾條件。
 使用者輸入：${prompt}
 
 規則：
@@ -1524,22 +1900,23 @@ ${frontSummary}
 6. intentType: 'card_search' (搜尋特定對象) 或 'general_chat' (一般閒聊)。
 
 請以 JSON 格式回應。`,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
-              searchText: { type: Type.STRING },
-              category: { 
-                type: Type.STRING, 
-                enum: ['all', 'employer', 'academic', 'staff', 'other'] 
+              searchText: { type: 'string' },
+              category: {
+                type: 'string',
+                enum: ['all', 'employer', 'academic', 'staff', 'other']
               },
-              country: { type: Type.STRING },
-              requireEmail: { type: Type.BOOLEAN },
-              requirePhone: { type: Type.BOOLEAN },
-              intentType: { 
-                type: Type.STRING, 
-                enum: ['card_search', 'general_chat'] 
+              country: { type: 'string' },
+              requireEmail: { type: 'boolean' },
+              requirePhone: { type: 'boolean' },
+              intentType: {
+                type: 'string',
+                enum: ['card_search', 'general_chat']
               }
             },
             required: ['intentType']
@@ -1547,7 +1924,8 @@ ${frontSummary}
         }
       });
 
-      const intent = JSON.parse(response.text || "{}");
+      const rawText = extractInteractionText(interaction);
+      const intent = JSON.parse(rawText || '{}');
       res.json({ success: true, intent });
     } catch (e: any) {
       console.error("Intent Extraction Error:", e);
@@ -1555,7 +1933,37 @@ ${frontSummary}
     }
   });
 
-  // --- 7.5. API：圖片資產管理 (POST) ---
+  // --- 7.5. API：圖片資產管理 (POST / GET private file) ---
+  app.get('/api/images/file/:imageId', async (req, res) => {
+    try {
+      const imageId = String(req.params.imageId || '');
+      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(imageId)) {
+        return res.status(400).json({ success: false, error: '無效的圖片識別碼' });
+      }
+      const doc = await db.collection('image_assets').doc(imageId).get();
+      if (!doc.exists) {
+        return res.status(404).json({ success: false, error: '找不到圖片資產' });
+      }
+      const asset = doc.data();
+      if (!asset?.storagePath || asset.status === 'deleted') {
+        return res.status(404).json({ success: false, error: '圖片已不存在' });
+      }
+      const file = storage.bucket().file(asset.storagePath);
+      const [exists] = await file.exists();
+      if (!exists) {
+        return res.status(404).json({ success: false, error: '找不到儲存空間檔案' });
+      }
+      const [metadata] = await file.getMetadata();
+      const [buffer] = await file.download();
+      res.setHeader('Content-Type', metadata.contentType || 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      return res.send(buffer);
+    } catch (e: any) {
+      console.error('Private Image Serve Error:', e);
+      return res.status(500).json({ success: false, error: e.message });
+    }
+  });
+
   app.post('/api/images', heavyLimiter, async (req, res) => {
     try {
       const { base64, url, cardId } = req.body;
@@ -1571,12 +1979,9 @@ ${frontSummary}
         const base64String = base64.includes(',') ? base64.split(',')[1] : base64;
         buffer = Buffer.from(base64String, 'base64');
       } else {
-        // Fetch from URL
-        const imageResponse = await fetch(url);
-        if (!imageResponse.ok) throw new Error(`Failed to fetch image from URL: ${url}`);
-        const arrayBuffer = await imageResponse.arrayBuffer();
-        buffer = Buffer.from(arrayBuffer);
-        mimeType = imageResponse.headers.get('content-type') || 'image/jpeg';
+        const fetched = await safeFetchImage(String(url));
+        buffer = fetched.buffer;
+        mimeType = fetched.mimeType;
         extension = mimeType.split('/')[1] || 'jpg';
       }
       
@@ -1603,10 +2008,12 @@ ${frontSummary}
       
       await file.save(buffer, {
         metadata: { contentType: mimeType },
-        public: true
+        public: !usePrivateImageStorage
       });
 
-      const downloadUrl = `https://storage.googleapis.com/${bucket.name}/${storagePath}`;
+      const downloadUrl = usePrivateImageStorage
+        ? `/api/images/file/${imageId}`
+        : `https://storage.googleapis.com/${bucket.name}/${storagePath}`;
 
       const assetData = {
         id: imageId,
@@ -1615,6 +2022,7 @@ ${frontSummary}
         sha256: hash,
         refCount: 0,
         status: 'active',
+        isPrivate: usePrivateImageStorage,
         createdAt: Date.now(),
         updatedAt: Date.now()
       };
@@ -1623,6 +2031,9 @@ ${frontSummary}
 
       res.json({ success: true, imageId, downloadUrl });
     } catch (e: any) {
+      if (e instanceof ImageFetchError) {
+        return res.status(e.statusCode).json({ success: false, error: e.message });
+      }
       console.error("Image Upload Error:", e);
       res.status(500).json({ success: false, error: e.message });
     }
@@ -1683,12 +2094,7 @@ ${frontSummary}
       if (!prompt) return res.status(400).json({ success: false, error: "Missing prompt" });
       
       const ai = getAiClient();
-      const model = 'gemini-4-hydrogen';
-
-      const config: any = {};
-      if (isSearchEnabled) {
-        config.tools = [{ googleSearch: {} }];
-      }
+      const model = GEMINI_DEFAULT_MODEL;
 
       let systemInstruction = "你是專為 QS Hub 名片管理系統設計的專業 AI 助理。";
       
@@ -1719,49 +2125,41 @@ ${frontSummary}
         systemInstruction += "\n\n【聯網搜尋規範】：\n1. 當你從網路獲取資訊時，請在回答末尾明確標註來源連結。\n2. 若使用者詢問的問題與名片無關，仍可正常進行網路搜尋。";
       }
 
-      const response = await ai.models.generateContent({
+      const interaction = await ai.interactions.create({
         model,
-        contents: prompt,
-        config: {
-          ...config,
-          systemInstruction: systemInstruction + "\n\n請務必以 JSON 格式回答，包含三個欄位：'reply' (你的回答文字), 'linkedCards' (一個陣列，若使用者提到多張名片或有多個符合結果，請填入包含 'id' 與 'name' 物件的陣列，否則為空陣列)。",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
+        store: false,
+        input: prompt,
+        tools: isSearchEnabled ? [{ type: 'google_search' }] : undefined,
+        system_instruction: systemInstruction + "\n\n請務必以 JSON 格式回答，包含兩個欄位：'reply' (你的回答文字), 'linkedCards' (一個陣列，若使用者提到多張名片或有多個符合結果，請填入包含 'id' 與 'name' 物件的陣列，否則為空陣列)。",
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
-              reply: { type: Type.STRING },
+              reply: { type: 'string' },
               linkedCards: {
-                type: Type.ARRAY,
+                type: 'array',
                 items: {
-                  type: Type.OBJECT,
+                  type: 'object',
                   properties: {
-                    id: { type: Type.STRING },
-                    name: { type: Type.STRING }
+                    id: { type: 'string' },
+                    name: { type: 'string' }
                   },
-                  required: ["id", "name"]
+                  required: ['id', 'name']
                 }
               }
             },
-            required: ["reply"]
+            required: ['reply']
           }
         }
       });
 
-      const candidate = response.candidates?.[0];
-      const groundingMetadata = candidate?.groundingMetadata;
-      const parsed = JSON.parse(response.text || "{}");
+      const rawText = extractInteractionText(interaction);
+      const parsed = JSON.parse(rawText || '{}');
       const reply = parsed.reply || "";
       const linkedCards = parsed.linkedCards || [];
-      
-      let sources: { title: string; url: string }[] = [];
-      if (groundingMetadata?.groundingChunks) {
-        sources = groundingMetadata.groundingChunks
-          .map((chunk: any) => ({
-            title: chunk.web?.title || "來源",
-            url: chunk.web?.uri || ""
-          }))
-          .filter((s: any) => s.url);
-      }
+      const sources = extractInteractionSources(interaction);
 
       res.json({ 
         success: true, 

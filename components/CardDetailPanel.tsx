@@ -506,7 +506,7 @@ export const CardDetailPanel: React.FC<CardDetailPanelProps> = ({
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 2xl:grid-cols-4 gap-2.5">
               {[
                 {
                   id: 'employer',
@@ -553,18 +553,18 @@ export const CardDetailPanel: React.FC<CardDetailPanelProps> = ({
                         category: cat.id as BusinessCardData['category'],
                       })
                     }
-                    className={`py-3 px-3.5 rounded-xl text-sm font-semibold transition-colors flex items-center justify-between border cursor-pointer ${
+                    className={`py-2.5 px-3 rounded-xl text-sm font-semibold transition-colors flex items-center justify-between gap-2 border cursor-pointer min-w-0 ${
                       isSelected
                         ? cat.activeCls
                         : 'bg-slate-50 text-slate-800 hover:bg-slate-100 border-slate-200'
                     }`}
                   >
-                    <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
                       <IconComp className="w-4 h-4 shrink-0" />
-                      <div className="text-left leading-snug truncate">
-                        <div>{cat.label}</div>
+                      <div className="text-left leading-tight min-w-0">
+                        <div className="whitespace-nowrap">{cat.label}</div>
                         <div
-                          className={`text-xs font-normal ${
+                          className={`text-xs font-normal whitespace-nowrap ${
                             isSelected ? 'text-white/85' : 'text-slate-500'
                           }`}
                         >
@@ -573,7 +573,7 @@ export const CardDetailPanel: React.FC<CardDetailPanelProps> = ({
                       </div>
                     </div>
                     <kbd
-                      className={`text-xs font-mono px-1.5 py-0.5 rounded ${
+                      className={`shrink-0 text-xs font-mono px-1.5 py-0.5 rounded ${
                         isSelected ? 'bg-white/20 text-white' : 'bg-white border border-slate-200 text-slate-600'
                       }`}
                     >

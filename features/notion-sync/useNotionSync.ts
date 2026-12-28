@@ -184,7 +184,10 @@ export const useNotionSync = (
                         await fetch('/api/notion/save', {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify(updatedCard),
+                          body: JSON.stringify({
+                            ...updatedCard,
+                            notionPageId: updatedCard.id,
+                          }),
                         });
                       } catch (e) {
                         console.error('Migration to ImageService failed in background', e);

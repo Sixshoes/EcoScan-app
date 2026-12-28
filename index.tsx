@@ -5,6 +5,7 @@ import './index.css';
 import App from './App';
 import { ToastProvider } from './components/ToastProvider';
 import { ConfirmDialogProvider } from './components/ConfirmDialogProvider';
+import { AccessGate } from './components/AccessGate';
 
 if (typeof window !== 'undefined') {
   (window as any).process = (window as any).process || {};
@@ -73,7 +74,9 @@ if (!rootElement) {
         <ErrorBoundary>
           <ToastProvider>
             <ConfirmDialogProvider>
-              <App />
+              <AccessGate>
+                <App />
+              </AccessGate>
             </ConfirmDialogProvider>
           </ToastProvider>
         </ErrorBoundary>
